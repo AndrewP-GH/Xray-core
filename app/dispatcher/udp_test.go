@@ -3,7 +3,8 @@ package dispatcher
 import (
 	"context"
 	"io"
-	"strings"
+	"maps"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -104,28 +105,99 @@ func (keepWriterHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	}
 }
 
-type asyncReplyHandler struct {
+type idleHandler struct{ outbound.Handler }
+
+func (idleHandler) Tag() string { return "proxy" }
+
+func (idleHandler) Dispatch(ctx context.Context, link *transport.Link) {}
+
+type earlyCloseHandler struct {
 	outbound.Handler
-	blockedWrite chan error
+	closed  chan struct{}
+	packets chan int
 }
 
-func (asyncReplyHandler) Tag() string { return "proxy" }
+func (earlyCloseHandler) Tag() string { return "proxy" }
 
-func (h asyncReplyHandler) Dispatch(ctx context.Context, link *transport.Link) {
-	go func() {
-		mb, _ := link.Reader.ReadMultiBuffer()
+func (h earlyCloseHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	common.Close(link.Writer)
+	close(h.closed)
+	n := 0
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		n += len(mb)
 		buf.ReleaseMulti(mb)
-		first := buf.New()
-		first.WriteString("first")
-		common.Must(link.Writer.WriteMultiBuffer(buf.MultiBuffer{first}))
-		go func() {
-			time.Sleep(100 * time.Millisecond)
-			common.Close(link.Writer)
-		}()
+		if err != nil {
+			h.packets <- n
+			return
+		}
+	}
+}
+
+type gate struct {
+	entered, released chan struct{}
+	enter, release    sync.Once
+}
+
+func newGate() *gate { return &gate{entered: make(chan struct{}), released: make(chan struct{})} }
+
+func (g *gate) wait() {
+	g.enter.Do(func() { close(g.entered) })
+	<-g.released
+}
+
+func (g *gate) open() { g.release.Do(func() { close(g.released) }) }
+
+type blockingWriteWriter struct{ *gate }
+
+func (w blockingWriteWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	w.wait()
+	return io.ErrClosedPipe
+}
+
+func (w blockingWriteWriter) Close() error {
+	w.open()
+	return nil
+}
+
+type blockingCloseWriter struct{ *gate }
+
+func (blockingCloseWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+func (w blockingCloseWriter) Close() error {
+	w.wait()
+	return nil
+}
+
+func (w blockingCloseWriter) Interrupt() { w.open() }
+
+type deferredCloseHandler struct {
+	outbound.Handler
+	parent   *gate
+	replyErr chan error
+	writer   chan buf.Writer
+}
+
+func (deferredCloseHandler) Tag() string { return "proxy" }
+
+func (h deferredCloseHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	mb, _ := link.Reader.ReadMultiBuffer()
+	buf.ReleaseMulti(mb)
+	if h.replyErr != nil {
 		reply := buf.New()
 		reply.WriteString("blocked")
-		h.blockedWrite <- link.Writer.WriteMultiBuffer(buf.MultiBuffer{reply})
-	}()
+		go func() { h.replyErr <- link.Writer.WriteMultiBuffer(buf.MultiBuffer{reply}) }()
+		<-h.parent.entered
+	}
+	go common.Close(link.Writer)
+	if h.writer != nil {
+		h.writer <- link.Writer
+	}
+	common.Interrupt(link.Reader)
 }
 
 type tagManager struct {
@@ -151,6 +223,7 @@ var (
 	destA = net.UDPDestination(net.ParseAddress("1.1.1.1"), 443)
 	destB = net.UDPDestination(net.ParseAddress("2.2.2.2"), 443)
 	destR = net.UDPDestination(net.ParseAddress("10.0.0.53"), 53)
+	destS = net.UDPDestination(net.ParseAddress("10.0.0.54"), 53)
 )
 
 func newUDPTest(t *testing.T, handlers ...outbound.Handler) (*DefaultDispatcher, context.Context) {
@@ -163,9 +236,9 @@ func newUDPTest(t *testing.T, handlers ...outbound.Handler) (*DefaultDispatcher,
 	return d, session.ContextWithInbound(t.Context(), &session.Inbound{Tag: "in"})
 }
 
-func dispatchUDP(ctx context.Context, d *DefaultDispatcher, reader buf.Reader, writer buf.Writer) chan error {
+func dispatchUDP(ctx context.Context, d *DefaultDispatcher, first net.Destination, reader buf.Reader, writer buf.Writer) chan error {
 	done := make(chan error, 1)
-	go func() { done <- d.DispatchLink(ctx, destA, &transport.Link{Reader: reader, Writer: writer}) }()
+	go func() { done <- d.DispatchLink(ctx, first, &transport.Link{Reader: reader, Writer: writer}) }()
 	return done
 }
 
@@ -207,7 +280,7 @@ func TestDispatchLinkRoutesEachUDPDestination(t *testing.T) {
 	d, ctx := newUDPTest(t, proxy, dnsOut)
 	upReader, upWriter := pipe.New()
 	downReader, downWriter := pipe.New()
-	done := dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	for _, p := range []struct {
 		dest    net.Destination
 		payload string
@@ -237,7 +310,7 @@ func TestDispatchLinkSniffsEachUDPDestination(t *testing.T) {
 	ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{Enabled: true}})
 	upReader, upWriter := pipe.New()
 	downReader, downWriter := pipe.New()
-	done := dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	utpSyn := make([]byte, 20)
 	utpSyn[0] = 0x41
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
@@ -245,9 +318,9 @@ func TestDispatchLinkSniffsEachUDPDestination(t *testing.T) {
 	replies := readReplies(t, downReader, 2)
 	common.Must(upWriter.Close())
 	waitDone(t, done)
-	for reply := range replies {
-		if !strings.HasPrefix(reply, "proxy:a1") && !strings.HasPrefix(reply, "bt:") {
-			t.Fatalf("unexpected reply %q", reply)
+	for _, want := range []string{"proxy:a1", "bt:" + string(utpSyn)} {
+		if _, ok := replies[want]; !ok {
+			t.Fatalf("missing reply %q in %q", want, slices.Collect(maps.Keys(replies)))
 		}
 	}
 }
@@ -255,30 +328,106 @@ func TestDispatchLinkSniffsEachUDPDestination(t *testing.T) {
 func TestDispatchLinkSkipsNilBufferOnUDPEOF(t *testing.T) {
 	d, ctx := newUDPTest(t, &echoHandler{tag: "proxy"})
 	_, downWriter := pipe.New()
-	waitDone(t, dispatchUDP(ctx, d, &scriptReader{packet(destA, []byte("a1"))}, downWriter))
+	waitDone(t, dispatchUDP(ctx, d, destA, &scriptReader{packet(destA, []byte("a1"))}, downWriter))
 }
 
 func TestDispatchLinkReturnsWhenHandlerKeepsUDPWriter(t *testing.T) {
 	d, ctx := newUDPTest(t, keepWriterHandler{})
 	upReader, upWriter := pipe.New()
 	_, downWriter := pipe.New()
-	done := dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
 	common.Must(upWriter.Close())
 	waitDone(t, done)
 }
 
 func TestDispatchLinkUnblocksUDPReplyOnClose(t *testing.T) {
-	h := asyncReplyHandler{blockedWrite: make(chan error, 1)}
+	parent := newGate()
+	h := deferredCloseHandler{parent: parent, replyErr: make(chan error, 1)}
 	d, ctx := newUDPTest(t, h)
 	upReader, upWriter := pipe.New()
-	_, downWriter := pipe.New(pipe.WithSizeLimit(0))
-	dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, blockingWriteWriter{parent})
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
 	select {
-	case <-h.blockedWrite:
+	case err := <-h.replyErr:
+		if err != io.ErrClosedPipe {
+			t.Fatalf("blocked reply error = %v, want %v", err, io.ErrClosedPipe)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("reply write stayed blocked after the handler closed its writer")
+	}
+	upWriter.Close()
+	waitDone(t, done)
+}
+
+func TestDispatchLinkInterruptsPendingUDPClose(t *testing.T) {
+	parent := newGate()
+	h := deferredCloseHandler{parent: parent, writer: make(chan buf.Writer, 1)}
+	d, ctx := newUDPTest(t, h)
+	upReader, upWriter := pipe.New()
+	done := dispatchUDP(ctx, d, destA, upReader, blockingCloseWriter{parent})
+	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	writer := <-h.writer
+	<-parent.entered
+	common.Interrupt(writer)
+	select {
+	case <-parent.released:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Interrupt() did not reach the inbound writer during a pending Close()")
+	}
+	upWriter.Close()
+	waitDone(t, done)
+}
+
+func TestDispatchLinkStopsUDPRoutesAfterReturn(t *testing.T) {
+	dnsOut := &echoHandler{tag: "dns"}
+	d, ctx := newUDPTest(t, idleHandler{}, dnsOut)
+	upReader, upWriter := pipe.New()
+	_, downWriter := pipe.New()
+	waitDone(t, dispatchUDP(ctx, d, destA, upReader, downWriter))
+	upWriter.WriteMultiBuffer(packet(destR, []byte("r1")))
+	time.Sleep(100 * time.Millisecond)
+	if n, _ := dnsOut.result(); n != 0 {
+		t.Fatalf("dns dispatches after DispatchLink returned = %d, want 0", n)
+	}
+	upWriter.Close()
+}
+
+func TestDispatchLinkRetiresUDPRouteOfReturnedHandler(t *testing.T) {
+	dnsOut := &echoHandler{tag: "dns"}
+	d, ctx := newUDPTest(t, idleHandler{}, dnsOut)
+	ctx = policy.ContextWithBufferPolicy(ctx, policy.Buffer{PerConnection: 0})
+	upReader, upWriter := pipe.New()
+	downReader, downWriter := pipe.New()
+	done := dispatchUDP(ctx, d, destR, upReader, downWriter)
+	for _, p := range []struct {
+		dest    net.Destination
+		payload string
+	}{{destR, "r1"}, {destA, "a1"}, {destA, "a2"}, {destA, "a3"}, {destS, "s1"}} {
+		common.Must(upWriter.WriteMultiBuffer(packet(p.dest, []byte(p.payload))))
+	}
+	replies := readReplies(t, downReader, 2)
+	if replies["dns:s1"] == nil || *replies["dns:s1"] != destS {
+		t.Fatalf("replies %v, want dns:s1 from %v", replies, destS)
+	}
+	upWriter.Close()
+	waitDone(t, done)
+}
+
+func TestDispatchLinkKeepsUDPInputAfterReplyClose(t *testing.T) {
+	h := earlyCloseHandler{closed: make(chan struct{}), packets: make(chan int, 1)}
+	d, ctx := newUDPTest(t, h)
+	upReader, upWriter := pipe.New()
+	_, downWriter := pipe.New()
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
+	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	<-h.closed
+	time.Sleep(50 * time.Millisecond)
+	upWriter.WriteMultiBuffer(packet(destA, []byte("a2")))
+	upWriter.Close()
+	waitDone(t, done)
+	if n := <-h.packets; n != 2 {
+		t.Fatalf("route received %d packets after its reply closed, want 2", n)
 	}
 }
 
@@ -287,7 +436,7 @@ func TestDispatchLinkInterruptsUDPRoutesOnAbort(t *testing.T) {
 	d, ctx := newUDPTest(t, proxy)
 	upReader, upWriter := pipe.New()
 	downReader, downWriter := pipe.New()
-	done := dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
 	readReplies(t, downReader, 1)
 	upWriter.Interrupt()
@@ -303,7 +452,7 @@ func TestDispatchLinkKeepsUDPBackpressure(t *testing.T) {
 	ctx = policy.ContextWithBufferPolicy(ctx, policy.Buffer{PerConnection: 0})
 	upReader, upWriter := pipe.New()
 	downReader, downWriter := pipe.New()
-	done := dispatchUDP(ctx, d, upReader, downWriter)
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	for _, p := range []string{"a1", "a2", "a3"} {
 		common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte(p))))
 	}
