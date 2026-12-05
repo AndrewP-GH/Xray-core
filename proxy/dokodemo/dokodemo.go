@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -213,6 +214,7 @@ func NewPacketWriter(conn net.PacketConn, d *net.Destination, mark int, back *ne
 }
 
 type PacketWriter struct {
+	sync.Mutex
 	conn  net.PacketConn
 	conns map[net.Destination]net.PacketConn
 	mark  int
@@ -220,6 +222,8 @@ type PacketWriter struct {
 }
 
 func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	w.Lock()
+	defer w.Unlock()
 	for {
 		mb2, b := buf.SplitFirst(mb)
 		mb = mb2
@@ -264,6 +268,8 @@ func (w *PacketWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 }
 
 func (w *PacketWriter) Close() error {
+	w.Lock()
+	defer w.Unlock()
 	for _, conn := range w.conns {
 		if conn != nil {
 			conn.Close()
