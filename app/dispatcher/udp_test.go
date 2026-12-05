@@ -332,6 +332,17 @@ func TestDispatchLinkSkipsNilBufferOnUDPEOF(t *testing.T) {
 	waitDone(t, dispatchUDP(ctx, d, destA, &scriptReader{packet(destA, []byte("a1"))}, downWriter))
 }
 
+func TestDispatchLinkDropsEmptyUDPDatagram(t *testing.T) {
+	dnsOut := &echoHandler{tag: "dns"}
+	d, ctx := newUDPTest(t, &echoHandler{tag: "proxy"}, dnsOut)
+	_, downWriter := pipe.New()
+	reader := &scriptReader{packet(destR, nil), packet(destA, []byte("a1"))}
+	waitDone(t, dispatchUDP(ctx, d, destA, reader, downWriter))
+	if n, _ := dnsOut.result(); n != 0 {
+		t.Fatalf("dns dispatches for an empty datagram = %d, want 0", n)
+	}
+}
+
 func TestDispatchLinkReturnsWhenHandlerKeepsUDPWriter(t *testing.T) {
 	d, ctx := newUDPTest(t, keepWriterHandler{})
 	upReader, upWriter := pipe.New()
@@ -423,7 +434,6 @@ func TestDispatchLinkKeepsUDPInputAfterReplyClose(t *testing.T) {
 	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
 	<-h.closed
-	time.Sleep(50 * time.Millisecond)
 	upWriter.WriteMultiBuffer(packet(destA, []byte("a2")))
 	upWriter.Close()
 	waitDone(t, done)
