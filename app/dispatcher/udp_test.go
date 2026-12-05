@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -461,4 +462,128 @@ func TestDispatchLinkKeepsUDPBackpressure(t *testing.T) {
 	readReplies(t, downReader, 3)
 	common.Must(upWriter.Close())
 	waitDone(t, done)
+}
+
+type recordWriter struct {
+	mu     sync.Mutex
+	ends   []string
+	closed chan struct{}
+}
+
+func (w *recordWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	buf.ReleaseMulti(mb)
+	return nil
+}
+
+func (w *recordWriter) end(how string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ends = append(w.ends, how)
+	if len(w.ends) == 1 {
+		close(w.closed)
+	}
+}
+
+func (w *recordWriter) Close() error {
+	w.end("close")
+	return nil
+}
+
+func (w *recordWriter) Interrupt() { w.end("interrupt") }
+
+type closeThenInterruptHandler struct {
+	outbound.Handler
+	release chan struct{}
+}
+
+func (closeThenInterruptHandler) Tag() string { return "proxy" }
+
+func (h closeThenInterruptHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	<-h.release
+	common.Close(link.Writer)
+	common.Interrupt(link.Writer)
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return
+		}
+	}
+}
+
+type countingRouter struct {
+	portRouter
+	picks atomic.Int32
+}
+
+func (r *countingRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
+	r.picks.Add(1)
+	return r.portRouter.PickRoute(ctx)
+}
+
+type afterReturnReader struct {
+	returned chan struct{}
+	next     buf.MultiBuffer
+}
+
+func (r *afterReturnReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	<-r.returned
+	if r.next == nil {
+		return nil, io.EOF
+	}
+	mb := r.next
+	r.next = nil
+	return mb, nil
+}
+
+func TestDispatchLinkClosesUDPWriterWhenRepliesEnd(t *testing.T) {
+	h := earlyCloseHandler{closed: make(chan struct{}), packets: make(chan int, 1)}
+	d, ctx := newUDPTest(t, h)
+	upReader, upWriter := pipe.New()
+	downReader, downWriter := pipe.New()
+	done := dispatchUDP(ctx, d, destA, upReader, downWriter)
+	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	if _, err := downReader.ReadMultiBufferTimeout(time.Second); err != io.EOF {
+		t.Fatalf("inbound writer read = %v, want %v while the handler still reads", err, io.EOF)
+	}
+	upWriter.Close()
+	waitDone(t, done)
+}
+
+func TestDispatchLinkKeepsUDPInterruptAfterReplyClose(t *testing.T) {
+	dnsOut := &echoHandler{tag: "dns"}
+	proxy := closeThenInterruptHandler{release: make(chan struct{})}
+	d, ctx := newUDPTest(t, proxy, dnsOut)
+	upReader, upWriter := pipe.New()
+	parent := &recordWriter{closed: make(chan struct{})}
+	done := dispatchUDP(ctx, d, destA, upReader, parent)
+	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	common.Must(upWriter.WriteMultiBuffer(packet(destR, []byte("r1"))))
+	time.Sleep(50 * time.Millisecond)
+	close(proxy.release)
+	time.Sleep(50 * time.Millisecond)
+	upWriter.Close()
+	waitDone(t, done)
+	<-parent.closed
+	parent.mu.Lock()
+	defer parent.mu.Unlock()
+	if parent.ends[0] != "interrupt" {
+		t.Fatalf("inbound writer ends = %v, want interrupt first", parent.ends)
+	}
+}
+
+func TestDispatchLinkSkipsRoutingAfterReturn(t *testing.T) {
+	m := tagManager{handlers: map[string]outbound.Handler{"proxy": idleHandler{}, "dns": &echoHandler{tag: "dns"}}}
+	router := new(countingRouter)
+	d := new(DefaultDispatcher)
+	common.Must(d.Init(nil, m, router, nil, nil))
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Tag: "in"})
+	reader := &afterReturnReader{returned: make(chan struct{}), next: packet(destR, []byte("r1"))}
+	_, downWriter := pipe.New()
+	waitDone(t, dispatchUDP(ctx, d, destA, reader, downWriter))
+	close(reader.returned)
+	time.Sleep(100 * time.Millisecond)
+	if n := router.picks.Load(); n != 1 {
+		t.Fatalf("route picks = %d, want 1", n)
+	}
 }

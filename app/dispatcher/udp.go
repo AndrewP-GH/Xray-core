@@ -108,9 +108,13 @@ func (r *udpRouter) demux() {
 func (r *udpRouter) writer(destination net.Destination, first *buf.Buffer) *pipe.Writer {
 	r.Lock()
 	w, found := r.routes[destination]
+	closed := r.closed
 	r.Unlock()
 	if found {
 		return w
+	}
+	if closed {
+		return nil
 	}
 	ctx := r.context(destination)
 	outbounds := session.OutboundsFromContext(ctx)
@@ -194,34 +198,26 @@ func (r *udpRouter) handlerReturned(route *pipe.Writer) {
 		r.closed = true
 		close(r.done)
 	}
-	finish, interrupted := r.finish()
 	r.Unlock()
 	route.Interrupt()
 	if last {
 		common.Interrupt(r.link.Reader)
-	}
-	if finish {
-		r.closeWriter(interrupted)
 	}
 }
 
 func (r *udpRouter) writerEnded(interrupted bool) {
 	r.Lock()
 	r.writers--
-	r.interrupted = interrupted
-	finish, interrupted := r.finish()
+	r.interrupted = r.interrupted || interrupted
+	finish := r.writers == 0
+	if finish {
+		r.closed, r.finished = true, true
+	}
+	interrupted = r.interrupted
 	r.Unlock()
 	if finish {
 		r.closeWriter(interrupted)
 	}
-}
-
-func (r *udpRouter) finish() (bool, bool) {
-	if r.handlers > 0 || r.writers > 0 || r.finished {
-		return false, false
-	}
-	r.finished = true
-	return true, r.interrupted
 }
 
 func (r *udpRouter) closeWriter(interrupted bool) {
@@ -232,8 +228,9 @@ func (r *udpRouter) closeWriter(interrupted bool) {
 	}
 }
 
-func (r *udpRouter) interruptClosingWriter() {
+func (r *udpRouter) interruptEndedWriter() {
 	r.Lock()
+	r.interrupted = true
 	finished := r.finished
 	r.Unlock()
 	if finished {
@@ -279,6 +276,6 @@ func (w *udpReplyWriter) end(interrupted bool) {
 	if w.ended.CompareAndSwap(false, true) {
 		w.router.writerEnded(interrupted)
 	} else if interrupted {
-		w.router.interruptClosingWriter()
+		w.router.interruptEndedWriter()
 	}
 }
