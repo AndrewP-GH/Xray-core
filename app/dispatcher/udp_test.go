@@ -530,6 +530,7 @@ func (h failHandler) Dispatch(ctx context.Context, link *transport.Link) {
 		mb, err := link.Reader.ReadMultiBuffer()
 		buf.ReleaseMulti(mb)
 		if err != nil {
+			common.Interrupt(link.Writer)
 			return
 		}
 	}
@@ -606,8 +607,8 @@ func TestDispatchLinkKeepsUDPCloseAfterFailedRoute(t *testing.T) {
 	<-parent.closed
 	parent.mu.Lock()
 	defer parent.mu.Unlock()
-	if parent.ends[0] != "close" {
-		t.Fatalf("inbound writer ends = %v, want close first", parent.ends)
+	if !slices.Equal(parent.ends, []string{"close"}) {
+		t.Fatalf("inbound writer ends = %v, want [close]", parent.ends)
 	}
 }
 

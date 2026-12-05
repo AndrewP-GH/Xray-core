@@ -34,7 +34,6 @@ type udpRouter struct {
 	writers  int
 	last     *udpReplyWriter
 	closed   bool
-	finished bool
 	done     chan struct{}
 }
 
@@ -211,7 +210,7 @@ func (r *udpRouter) writerEnded(w *udpReplyWriter) {
 	r.writers--
 	finish := r.writers == 0
 	if finish {
-		r.closed, r.finished, r.last = true, true, w
+		r.closed, r.last = true, w
 	}
 	interrupted := w.aborted.Load()
 	r.Unlock()
