@@ -182,8 +182,7 @@ func (w *udpReplyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	if w.source != nil {
 		for _, b := range mb {
 			if b.UDP == nil {
-				source := *w.source
-				b.UDP = &source
+				b.UDP = new(*w.source)
 			}
 		}
 	}

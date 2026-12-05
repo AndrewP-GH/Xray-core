@@ -2,6 +2,7 @@ package dispatcher
 
 import (
 	"context"
+	goerrors "errors"
 	"strings"
 	"sync"
 	"time"
@@ -462,7 +463,7 @@ func (d *DefaultDispatcher) pickHandler(ctx context.Context, destination net.Des
 			}
 			errors.LogWarning(ctx, "non existing outTag: ", outTag)
 			return ctx, nil, "" // DO NOT CHANGE: the traffic shouldn't be processed by default outbound if the specified outbound tag doesn't exist (yet), e.g., VLESS Reverse Proxy
-		} else if err != common.ErrNoClue {
+		} else if !goerrors.Is(err, common.ErrNoClue) {
 			errors.LogErrorInner(ctx, err, "failed to pick route for ", destination)
 		}
 		errors.LogInfo(ctx, "default route for ", destination)

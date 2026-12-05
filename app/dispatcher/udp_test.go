@@ -83,7 +83,7 @@ func TestDispatchLinkRoutesEachUDPDestination(t *testing.T) {
 	r := net.UDPDestination(net.ParseAddress("10.0.0.53"), 53)
 	upReader, upWriter := pipe.New()
 	downReader, downWriter := pipe.New()
-	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: "in"})
+	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Tag: "in"})
 	done := make(chan error, 1)
 	go func() { done <- d.DispatchLink(ctx, a, &transport.Link{Reader: upReader, Writer: downWriter}) }()
 
