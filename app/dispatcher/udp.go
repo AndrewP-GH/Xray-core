@@ -2,9 +2,11 @@ package dispatcher
 
 import (
 	"context"
+	"io"
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
@@ -34,12 +36,11 @@ type udpRouter struct {
 
 func (d *DefaultDispatcher) udpDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
 	outbounds := session.OutboundsFromContext(ctx)
-	ob := outbounds[len(outbounds)-1]
 	r := &udpRouter{
 		d:        d,
 		ctx:      ctx,
 		link:     link,
-		outbound: *ob,
+		outbound: *outbounds[len(outbounds)-1],
 		routes:   make(map[net.Destination]*pipe.Writer),
 		tags:     make(map[string]*pipe.Writer),
 		done:     make(chan struct{}),
@@ -61,21 +62,18 @@ func (d *DefaultDispatcher) udpDispatch(ctx context.Context, link *transport.Lin
 	}
 	r.Lock()
 	w := r.start(ctx, handler, detour, nil)
-	r.routes[ob.OriginalTarget] = w
+	r.routes[r.outbound.OriginalTarget] = w
 	r.tags[handler.Tag()] = w
 	r.Unlock()
-	go r.demux(ob.OriginalTarget)
+	go r.demux()
 	<-r.done
 }
 
-func (r *udpRouter) demux(first net.Destination) {
+func (r *udpRouter) demux() {
 	for {
 		mb, err := r.link.Reader.ReadMultiBuffer()
-		if err != nil {
-			break
-		}
 		for _, b := range mb {
-			destination := first
+			destination := r.outbound.OriginalTarget
 			if b.UDP != nil {
 				destination = *b.UDP
 			}
@@ -85,13 +83,14 @@ func (r *udpRouter) demux(first net.Destination) {
 				b.Release()
 			}
 		}
+		if err != nil {
+			break
+		}
 	}
 	r.Lock()
 	defer r.Unlock()
 	for _, w := range r.routes {
-		if w != nil {
-			common.Close(w)
-		}
+		common.Close(w)
 	}
 }
 
@@ -112,18 +111,19 @@ func (r *udpRouter) writer(destination net.Destination) *pipe.Writer {
 		}
 	}
 	ctx, handler, detour := r.d.pickHandler(ctx, destination)
+	if handler == nil {
+		return nil
+	}
 	r.Lock()
 	defer r.Unlock()
 	if r.closed {
 		return nil
 	}
-	if handler != nil {
-		shared := ob.Target == destination
-		if w = r.tags[handler.Tag()]; w == nil || !shared {
-			w = r.start(ctx, handler, detour, &destination)
-			if shared {
-				r.tags[handler.Tag()] = w
-			}
+	shared := ob.Target == destination
+	if w = r.tags[handler.Tag()]; w == nil || !shared {
+		w = r.start(ctx, handler, detour, &destination)
+		if shared {
+			r.tags[handler.Tag()] = w
 		}
 	}
 	r.routes[destination] = w
@@ -149,33 +149,46 @@ func (r *udpRouter) context(destination net.Destination) context.Context {
 }
 
 func (r *udpRouter) start(ctx context.Context, handler outbound.Handler, detour string, source *net.Destination) *pipe.Writer {
-	reader, writer := pipe.New(pipe.DiscardOverflow(), pipe.WithSizeLimit(16*1024))
+	reader, writer := pipe.New(append(pipe.OptionsFromContext(r.ctx), pipe.DiscardOverflow())...)
+	reply := &udpReplyWriter{router: r, source: source, ended: make(chan struct{})}
 	r.active++
 	go func() {
-		runHandler(ctx, handler, detour, &transport.Link{Reader: reader, Writer: &udpReplyWriter{router: r, source: source}})
-		r.stop(writer)
+		runHandler(ctx, handler, detour, &transport.Link{Reader: reader, Writer: reply})
+		<-reply.ended
+		r.stop(writer, reply.interrupted.Load())
 	}()
 	return writer
 }
 
-func (r *udpRouter) stop(w *pipe.Writer) {
+func (r *udpRouter) stop(w *pipe.Writer, interrupted bool) {
 	r.Lock()
 	defer r.Unlock()
 	common.Close(w)
 	maps.DeleteFunc(r.routes, func(_ net.Destination, v *pipe.Writer) bool { return v == w })
 	maps.DeleteFunc(r.tags, func(_ string, v *pipe.Writer) bool { return v == w })
 	r.active--
-	if r.active == 0 {
-		r.closed = true
-		common.Close(r.link.Writer)
-		common.Interrupt(r.link.Reader)
-		close(r.done)
+	if r.active > 0 {
+		return
 	}
+	r.closed = true
+	if interrupted {
+		common.Interrupt(r.link.Writer)
+	} else {
+		r.writeMu.Lock()
+		common.Close(r.link.Writer)
+		r.writeMu.Unlock()
+	}
+	common.Interrupt(r.link.Reader)
+	close(r.done)
 }
 
 type udpReplyWriter struct {
-	router *udpRouter
-	source *net.Destination
+	router      *udpRouter
+	source      *net.Destination
+	sealed      atomic.Bool
+	interrupted atomic.Bool
+	once        sync.Once
+	ended       chan struct{}
 }
 
 func (w *udpReplyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -188,5 +201,23 @@ func (w *udpReplyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	}
 	w.router.writeMu.Lock()
 	defer w.router.writeMu.Unlock()
+	if w.sealed.Load() {
+		buf.ReleaseMulti(mb)
+		return io.ErrClosedPipe
+	}
 	return w.router.link.Writer.WriteMultiBuffer(mb)
+}
+
+func (w *udpReplyWriter) Close() error {
+	w.router.writeMu.Lock()
+	w.sealed.Store(true)
+	w.router.writeMu.Unlock()
+	w.once.Do(func() { close(w.ended) })
+	return nil
+}
+
+func (w *udpReplyWriter) Interrupt() {
+	w.interrupted.Store(true)
+	w.sealed.Store(true)
+	w.once.Do(func() { close(w.ended) })
 }

@@ -37,6 +37,7 @@ func (portRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
 type echoHandler struct {
 	outbound.Handler
 	tag        string
+	stripUDP   bool
 	mu         sync.Mutex
 	dispatches int
 }
@@ -55,6 +56,9 @@ func (h *echoHandler) Dispatch(ctx context.Context, link *transport.Link) {
 		for _, b := range mb {
 			reply := buf.New()
 			reply.WriteString(h.tag + ":" + b.String())
+			if !h.stripUDP {
+				reply.UDP = b.UDP
+			}
 			b.Release()
 			if link.Writer.WriteMultiBuffer(buf.MultiBuffer{reply}) != nil {
 				break
@@ -70,11 +74,16 @@ type tagManager struct {
 	handlers map[string]*echoHandler
 }
 
-func (m tagManager) GetHandler(tag string) outbound.Handler { return m.handlers[tag] }
-func (m tagManager) GetDefaultHandler() outbound.Handler    { return m.handlers["proxy"] }
+func (m tagManager) GetHandler(tag string) outbound.Handler {
+	if h, ok := m.handlers[tag]; ok {
+		return h
+	}
+	return nil
+}
+func (m tagManager) GetDefaultHandler() outbound.Handler { return m.handlers["proxy"] }
 
 func TestDispatchLinkRoutesEachUDPDestination(t *testing.T) {
-	proxy, dnsOut := &echoHandler{tag: "proxy"}, &echoHandler{tag: "dns"}
+	proxy, dnsOut := &echoHandler{tag: "proxy"}, &echoHandler{tag: "dns", stripUDP: true}
 	d := new(DefaultDispatcher)
 	common.Must(d.Init(nil, tagManager{handlers: map[string]*echoHandler{"proxy": proxy, "dns": dnsOut}}, portRouter{}, nil, nil))
 
@@ -108,13 +117,10 @@ func TestDispatchLinkRoutesEachUDPDestination(t *testing.T) {
 			pkt.Release()
 		}
 	}
-	for _, want := range []string{"proxy:a1", "proxy:b1", "dns:r1", "proxy:a2"} {
-		if _, ok := replies[want]; !ok {
-			t.Fatalf("missing reply %q in %v", want, replies)
+	for reply, source := range map[string]net.Destination{"proxy:a1": a, "proxy:b1": b, "dns:r1": r, "proxy:a2": a} {
+		if got, ok := replies[reply]; !ok || got == nil || *got != source {
+			t.Fatalf("reply %q source = %v, want %v; replies %v", reply, got, source, replies)
 		}
-	}
-	if got := replies["dns:r1"]; got == nil || *got != r {
-		t.Fatalf("dns reply source = %v, want %v", got, r)
 	}
 
 	common.Must(upWriter.Close())
