@@ -21,21 +21,21 @@ import (
 
 type udpRouter struct {
 	sync.Mutex
-	writeMu     sync.Mutex
-	d           *DefaultDispatcher
-	ctx         context.Context
-	link        *transport.Link
-	outbound    session.Outbound
-	content     *session.Content
-	access      *log.AccessMessage
-	routes      map[net.Destination]*pipe.Writer
-	tags        map[string]*pipe.Writer
-	handlers    int
-	writers     int
-	interrupted bool
-	closed      bool
-	finished    bool
-	done        chan struct{}
+	writeMu  sync.Mutex
+	d        *DefaultDispatcher
+	ctx      context.Context
+	link     *transport.Link
+	outbound session.Outbound
+	content  *session.Content
+	access   *log.AccessMessage
+	routes   map[net.Destination]*pipe.Writer
+	tags     map[string]*pipe.Writer
+	handlers int
+	writers  int
+	last     *udpReplyWriter
+	closed   bool
+	finished bool
+	done     chan struct{}
 }
 
 func (d *DefaultDispatcher) udpDispatch(ctx context.Context, link *transport.Link, destination net.Destination) {
@@ -79,7 +79,8 @@ func (r *udpRouter) demux() {
 		var mb buf.MultiBuffer
 		mb, err = r.link.Reader.ReadMultiBuffer()
 		for _, b := range mb {
-			if b == nil {
+			if b.IsEmpty() {
+				b.Release()
 				continue
 			}
 			destination := r.outbound.OriginalTarget
@@ -146,7 +147,7 @@ func (r *udpRouter) writer(destination net.Destination, first *buf.Buffer) *pipe
 }
 
 func sniffDatagram(ctx context.Context, datagram *buf.Buffer, metadataOnly bool) (SniffResult, error) {
-	if metadataOnly || datagram.IsEmpty() {
+	if metadataOnly {
 		return NewSniffer(ctx).SniffMetadata(ctx)
 	}
 	reader, writer := pipe.New(pipe.WithoutSizeLimit())
@@ -205,15 +206,14 @@ func (r *udpRouter) handlerReturned(route *pipe.Writer) {
 	}
 }
 
-func (r *udpRouter) writerEnded(interrupted bool) {
+func (r *udpRouter) writerEnded(w *udpReplyWriter) {
 	r.Lock()
 	r.writers--
-	r.interrupted = r.interrupted || interrupted
 	finish := r.writers == 0
 	if finish {
-		r.closed, r.finished = true, true
+		r.closed, r.finished, r.last = true, true, w
 	}
-	interrupted = r.interrupted
+	interrupted := w.aborted.Load()
 	r.Unlock()
 	if finish {
 		r.closeWriter(interrupted)
@@ -228,21 +228,21 @@ func (r *udpRouter) closeWriter(interrupted bool) {
 	}
 }
 
-func (r *udpRouter) interruptEndedWriter() {
+func (r *udpRouter) interruptEndedWriter(w *udpReplyWriter) {
 	r.Lock()
-	r.interrupted = true
-	finished := r.finished
+	last := r.last == w
 	r.Unlock()
-	if finished {
+	if last {
 		common.Interrupt(r.link.Writer)
 	}
 }
 
 type udpReplyWriter struct {
-	router *udpRouter
-	source *net.Destination
-	sealed atomic.Bool
-	ended  atomic.Bool
+	router  *udpRouter
+	source  *net.Destination
+	sealed  atomic.Bool
+	ended   atomic.Bool
+	aborted atomic.Bool
 }
 
 func (w *udpReplyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
@@ -273,9 +273,12 @@ func (w *udpReplyWriter) Interrupt() {
 
 func (w *udpReplyWriter) end(interrupted bool) {
 	w.sealed.Store(true)
+	if interrupted {
+		w.aborted.Store(true)
+	}
 	if w.ended.CompareAndSwap(false, true) {
-		w.router.writerEnded(interrupted)
+		w.router.writerEnded(w)
 	} else if interrupted {
-		w.router.interruptEndedWriter()
+		w.router.interruptEndedWriter(w)
 	}
 }

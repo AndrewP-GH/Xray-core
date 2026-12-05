@@ -468,10 +468,19 @@ type recordWriter struct {
 	mu     sync.Mutex
 	ends   []string
 	closed chan struct{}
+	wrote  chan struct{}
+}
+
+func newRecordWriter() *recordWriter {
+	return &recordWriter{closed: make(chan struct{}), wrote: make(chan struct{}, 1)}
 }
 
 func (w *recordWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	buf.ReleaseMulti(mb)
+	select {
+	case w.wrote <- struct{}{}:
+	default:
+	}
 	return nil
 }
 
@@ -491,17 +500,32 @@ func (w *recordWriter) Close() error {
 
 func (w *recordWriter) Interrupt() { w.end("interrupt") }
 
-type closeThenInterruptHandler struct {
-	outbound.Handler
-	release chan struct{}
-}
+type closeThenInterruptHandler struct{ outbound.Handler }
 
 func (closeThenInterruptHandler) Tag() string { return "proxy" }
 
-func (h closeThenInterruptHandler) Dispatch(ctx context.Context, link *transport.Link) {
-	<-h.release
+func (closeThenInterruptHandler) Dispatch(ctx context.Context, link *transport.Link) {
 	common.Close(link.Writer)
 	common.Interrupt(link.Writer)
+	for {
+		mb, err := link.Reader.ReadMultiBuffer()
+		buf.ReleaseMulti(mb)
+		if err != nil {
+			return
+		}
+	}
+}
+
+type failHandler struct {
+	outbound.Handler
+	failed chan struct{}
+}
+
+func (failHandler) Tag() string { return "proxy" }
+
+func (h failHandler) Dispatch(ctx context.Context, link *transport.Link) {
+	common.Interrupt(link.Writer)
+	close(h.failed)
 	for {
 		mb, err := link.Reader.ReadMultiBuffer()
 		buf.ReleaseMulti(mb)
@@ -523,12 +547,14 @@ func (r *countingRouter) PickRoute(ctx routing.Context) (routing.Route, error) {
 
 type afterReturnReader struct {
 	returned chan struct{}
+	drained  chan struct{}
 	next     buf.MultiBuffer
 }
 
 func (r *afterReturnReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
 	<-r.returned
 	if r.next == nil {
+		close(r.drained)
 		return nil, io.EOF
 	}
 	mb := r.next
@@ -551,24 +577,37 @@ func TestDispatchLinkClosesUDPWriterWhenRepliesEnd(t *testing.T) {
 }
 
 func TestDispatchLinkKeepsUDPInterruptAfterReplyClose(t *testing.T) {
-	dnsOut := &echoHandler{tag: "dns"}
-	proxy := closeThenInterruptHandler{release: make(chan struct{})}
-	d, ctx := newUDPTest(t, proxy, dnsOut)
+	d, ctx := newUDPTest(t, closeThenInterruptHandler{})
 	upReader, upWriter := pipe.New()
-	parent := &recordWriter{closed: make(chan struct{})}
+	parent := newRecordWriter()
 	done := dispatchUDP(ctx, d, destA, upReader, parent)
 	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	upWriter.Close()
+	waitDone(t, done)
+	parent.mu.Lock()
+	defer parent.mu.Unlock()
+	if !slices.Contains(parent.ends, "interrupt") {
+		t.Fatalf("inbound writer ends = %v, want an interrupt", parent.ends)
+	}
+}
+
+func TestDispatchLinkKeepsUDPCloseAfterFailedRoute(t *testing.T) {
+	proxy, dnsOut := failHandler{failed: make(chan struct{})}, &echoHandler{tag: "dns"}
+	d, ctx := newUDPTest(t, proxy, dnsOut)
+	upReader, upWriter := pipe.New()
+	parent := newRecordWriter()
+	done := dispatchUDP(ctx, d, destR, upReader, parent)
 	common.Must(upWriter.WriteMultiBuffer(packet(destR, []byte("r1"))))
-	time.Sleep(50 * time.Millisecond)
-	close(proxy.release)
-	time.Sleep(50 * time.Millisecond)
+	<-parent.wrote
+	common.Must(upWriter.WriteMultiBuffer(packet(destA, []byte("a1"))))
+	<-proxy.failed
 	upWriter.Close()
 	waitDone(t, done)
 	<-parent.closed
 	parent.mu.Lock()
 	defer parent.mu.Unlock()
-	if parent.ends[0] != "interrupt" {
-		t.Fatalf("inbound writer ends = %v, want interrupt first", parent.ends)
+	if parent.ends[0] != "close" {
+		t.Fatalf("inbound writer ends = %v, want close first", parent.ends)
 	}
 }
 
@@ -578,11 +617,11 @@ func TestDispatchLinkSkipsRoutingAfterReturn(t *testing.T) {
 	d := new(DefaultDispatcher)
 	common.Must(d.Init(nil, m, router, nil, nil))
 	ctx := session.ContextWithInbound(t.Context(), &session.Inbound{Tag: "in"})
-	reader := &afterReturnReader{returned: make(chan struct{}), next: packet(destR, []byte("r1"))}
+	reader := &afterReturnReader{returned: make(chan struct{}), drained: make(chan struct{}), next: packet(destR, []byte("r1"))}
 	_, downWriter := pipe.New()
 	waitDone(t, dispatchUDP(ctx, d, destA, reader, downWriter))
 	close(reader.returned)
-	time.Sleep(100 * time.Millisecond)
+	<-reader.drained
 	if n := router.picks.Load(); n != 1 {
 		t.Fatalf("route picks = %d, want 1", n)
 	}
